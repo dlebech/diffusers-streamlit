@@ -12,6 +12,7 @@ import time
 import weakref
 
 import pytest
+import sse_starlette.sse
 import torch
 import uvicorn
 from mcp import Client
@@ -295,6 +296,9 @@ def fake_exit(monkeypatch):
         raise _Exited(status)
 
     monkeypatch.setattr(mcp_server.os, "_exit", _exit)
+    # handle_exit goes through sse-starlette's patch, which sets this process-wide flag;
+    # restore it so later tests' SSE streams aren't closed at once.
+    monkeypatch.setattr(sse_starlette.sse.AppStatus, "should_exit", False)
 
 
 @pytest.fixture
