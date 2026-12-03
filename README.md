@@ -85,7 +85,7 @@ Out of memory errors occur frequently in my setup (8GB GPU), even though I've tr
 uv run python mcp_server.py
 ```
 
-It listens on `http://127.0.0.1:8765/mcp`. Use `--port` to change the port, and `--preload <slug>` to load a model at startup instead of on the first call. To add it to Claude Code:
+It listens on `http://127.0.0.1:8765/mcp`. Use `--port` to change the port, and `--preload <slug>` to load a model at startup instead of on the first call. Ctrl+C stops it within a few seconds, abandoning a generation in progress; press it twice to quit at once. To add it to Claude Code:
 
 ```
 claude mcp add --transport http diffusers http://127.0.0.1:8765/mcp

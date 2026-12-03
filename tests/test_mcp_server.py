@@ -4,11 +4,17 @@ import gc
 import io
 import json
 import os
+import signal
+import socket
+import subprocess
 import sys
+import time
 import weakref
 
 import pytest
+import sse_starlette.sse
 import torch
+import uvicorn
 from mcp import Client
 from PIL import Image
 
@@ -275,3 +281,104 @@ async def test_sdxl_inpaint_only_checks_the_minimum_input_size(client, fake_pipe
     make_image(small, size=(10, 10))
     text = error_text(await client.call_tool("inpaint", {**args, "image_path": small}))
     assert "between 64 and 2048" in text
+
+
+class _Exited(BaseException):
+    """Stands in for os._exit in the shutdown tests."""
+
+    def __init__(self, status):
+        self.status = status
+
+
+@pytest.fixture
+def fake_exit(monkeypatch):
+    def _exit(status):
+        raise _Exited(status)
+
+    monkeypatch.setattr(mcp_server.os, "_exit", _exit)
+    # handle_exit goes through sse-starlette's patch, which sets this process-wide flag;
+    # restore it so later tests' SSE streams aren't closed at once.
+    monkeypatch.setattr(sse_starlette.sse.AppStatus, "should_exit", False)
+
+
+@pytest.fixture
+def timers(monkeypatch):
+    """Records the threading.Timers the server creates instead of starting them."""
+    made = []
+
+    class FakeTimer:
+        def __init__(self, interval, function, args=None, kwargs=None):
+            self.interval, self.function = interval, function
+            self.args, self.kwargs = args or (), kwargs or {}
+            self.daemon = False
+            self.started = False
+            made.append(self)
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(mcp_server.threading, "Timer", FakeTimer)
+    return made
+
+
+def _server():
+    return mcp_server._Server(uvicorn.Config(app=mcp_server.mcp.streamable_http_app(host=mcp_server.HOST)))
+
+
+def test_first_signal_shuts_down_and_starts_watchdog(fake_exit, timers):
+    server = _server()
+    server.handle_exit(signal.SIGINT, None)
+    assert server.should_exit
+    [timer] = timers
+    assert timer.started and timer.daemon
+    assert timer.interval == mcp_server.SHUTDOWN_TIMEOUT + 2
+    with pytest.raises(_Exited) as exited:
+        timer.function(*timer.args, **timer.kwargs)
+    assert exited.value.status == 1
+
+
+def test_second_signal_quits_at_once(fake_exit, timers):
+    server = _server()
+    server.handle_exit(signal.SIGINT, None)
+    with pytest.raises(_Exited) as exited:
+        server.handle_exit(signal.SIGINT, None)
+    assert exited.value.status == 1
+
+
+@pytest.mark.parametrize("raises, status", [(True, 130), (False, 0)])
+def test_serve_exit_status(fake_exit, monkeypatch, raises, status):
+    def run(self):
+        if raises:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(mcp_server._Server, "run", run)
+    with pytest.raises(_Exited) as exited:
+        mcp_server.serve(0)
+    assert exited.value.status == status
+
+
+def test_ctrl_c_stops_real_server():
+    """Starts the real server (no model loaded), sends SIGINT and expects a quick exit with 130."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mcp_server.py")
+    proc = subprocess.Popen(
+        [sys.executable, script, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            assert proc.poll() is None, "server exited before it was up"
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                assert time.monotonic() < deadline, "server did not start"
+                time.sleep(0.1)
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=5) == 130
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
