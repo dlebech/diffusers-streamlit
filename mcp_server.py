@@ -9,11 +9,14 @@ import asyncio
 import io
 import json
 import os
+import sys
+import threading
 
 import anyio
 import anyio.from_thread
 import anyio.to_thread
 import torch
+import uvicorn
 from mcp.server.mcpserver import Context, Image as McpImage, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image, UnidentifiedImageError
@@ -22,6 +25,9 @@ from sd2 import generate as gen
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+# On Ctrl+C, open connections get this long to finish; then the process exits even if a
+# generation is still running (its worker thread can't be interrupted).
+SHUTDOWN_TIMEOUT = 3
 THUMBNAIL_SIZE = 256
 MIN_SIZE, MAX_SIZE = 64, 2048
 # Next to this file, like the app's outputs/ when run from the repo root.
@@ -345,6 +351,45 @@ async def inpaint(
     )  # fmt: skip
 
 
+class _Server(uvicorn.Server):
+    """uvicorn's server, with a shutdown that can't hang: a second Ctrl+C quits at once, and a
+    graceful shutdown is cut short after SHUTDOWN_TIMEOUT (plus a little for uvicorn's own steps)."""
+
+    def handle_exit(self, sig, frame):
+        if self.should_exit:
+            print("Force quitting.", file=sys.stderr, flush=True)
+            os._exit(1)
+        super().handle_exit(sig, frame)
+        watchdog = threading.Timer(SHUTDOWN_TIMEOUT + 2, _exit_now, args=("Shutdown timed out, quitting.",))
+        watchdog.daemon = True
+        watchdog.start()
+
+
+def _exit_now(message=None):
+    if message:
+        print(message, file=sys.stderr, flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Not sys.exit: it would wait for a running generation's worker thread.
+    os._exit(0)
+
+
+def serve(port):
+    app = mcp.streamable_http_app(host=HOST)
+    config = uvicorn.Config(
+        app,
+        host=HOST,
+        port=port,
+        log_level=mcp.settings.log_level.lower(),
+        timeout_graceful_shutdown=SHUTDOWN_TIMEOUT,
+    )
+    try:
+        _Server(config).run()
+    except KeyboardInterrupt:
+        pass  # uvicorn re-raises the Ctrl+C after shutting down.
+    _exit_now()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -357,7 +402,7 @@ def main():
         print(f"Preloading {args.preload} ({mode})")
         gen.get_pipeline(mode, version=version, enable_cpu_offload=gen.needs_cpu_offload(version))
 
-    mcp.run("streamable-http", host=HOST, port=args.port)
+    serve(args.port)
 
 
 if __name__ == "__main__":
