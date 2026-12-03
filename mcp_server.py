@@ -360,18 +360,18 @@ class _Server(uvicorn.Server):
             print("Force quitting.", file=sys.stderr, flush=True)
             os._exit(1)
         super().handle_exit(sig, frame)
-        watchdog = threading.Timer(SHUTDOWN_TIMEOUT + 2, _exit_now, args=("Shutdown timed out, quitting.",))
+        watchdog = threading.Timer(SHUTDOWN_TIMEOUT + 2, _exit_now, args=(1, "Shutdown timed out, quitting."))
         watchdog.daemon = True
         watchdog.start()
 
 
-def _exit_now(message=None):
+def _exit_now(status, message=None):
     if message:
         print(message, file=sys.stderr, flush=True)
     sys.stdout.flush()
     sys.stderr.flush()
     # Not sys.exit: it would wait for a running generation's worker thread.
-    os._exit(0)
+    os._exit(status)
 
 
 def serve(port):
@@ -386,8 +386,8 @@ def serve(port):
     try:
         _Server(config).run()
     except KeyboardInterrupt:
-        pass  # uvicorn re-raises the Ctrl+C after shutting down.
-    _exit_now()
+        _exit_now(130)  # uvicorn re-raises the Ctrl+C after shutting down; 128 + SIGINT, as for Ctrl+C.
+    _exit_now(0)
 
 
 def main():
